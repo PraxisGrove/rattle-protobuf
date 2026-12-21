@@ -1,0 +1,547 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-protobuf`: Zero-panic Proto3 binary wire codec (varint, ZigZag, fixed32/64,
+//! length-delimited submessages, packed repeated scalars) and 5-byte gRPC Length-Prefixed framer.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::vec::Vec;
+
+pub const MAX_FIELD_NUMBER: u32 = (1u32 << 29) - 1;
+pub const DEFAULT_MAX_GRPC_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WireType {
+    Varint = 0,
+    Fixed64 = 1,
+    LengthDelimited = 2,
+    Fixed32 = 5,
+}
+
+impl WireType {
+    pub fn from_u32(v: u32) -> Result<WireType, ProtoError> {
+        match v {
+            0 => Ok(WireType::Varint),
+            1 => Ok(WireType::Fixed64),
+            2 => Ok(WireType::LengthDelimited),
+            5 => Ok(WireType::Fixed32),
+            _ => Err(ProtoError::UnsupportedWireType(v)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProtoError {
+    UnexpectedEof,
+    VarintOverflow,
+    InvalidFieldNumber,
+    UnsupportedWireType(u32),
+    InvalidUtf8,
+    GrpcFrameTooLarge,
+    InvalidGrpcCompressionFlag(u8),
+}
+
+pub fn encode_varint(mut val: u64, out: &mut Vec<u8>) {
+    while val >= 0x80 {
+        out.push(((val as u8) & 0x7F) | 0x80);
+        val >>= 7;
+    }
+    out.push(val as u8);
+}
+
+pub fn decode_varint(buf: &[u8]) -> Result<(u64, usize), ProtoError> {
+    let mut acc = 0u64;
+    let mut shift = 0u32;
+    let mut i = 0;
+    while i < 10 {
+        if i >= buf.len() {
+            return Err(ProtoError::UnexpectedEof);
+        }
+        let b = buf[i];
+        if i == 9 && b > 0x01 {
+            return Err(ProtoError::VarintOverflow);
+        }
+        acc |= ((b & 0x7F) as u64) << shift;
+        i += 1;
+        if (b & 0x80) == 0 {
+            return Ok((acc, i));
+        }
+        shift += 7;
+    }
+    Err(ProtoError::VarintOverflow)
+}
+
+pub fn zigzag_encode_i64(n: i64) -> u64 {
+    ((n << 1) ^ (n >> 63)) as u64
+}
+
+pub fn zigzag_decode_i64(z: u64) -> i64 {
+    ((z >> 1) as i64) ^ (-((z & 1) as i64))
+}
+
+pub fn zigzag_encode_i32(n: i32) -> u32 {
+    ((n << 1) ^ (n >> 31)) as u32
+}
+
+pub fn zigzag_decode_i32(z: u32) -> i32 {
+    ((z >> 1) as i32) ^ (-((z & 1) as i32))
+}
+
+// ---------------------------------------------------------------------------
+// ProtoWriter
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default)]
+pub struct ProtoWriter {
+    buf: Vec<u8>,
+}
+
+impl ProtoWriter {
+    pub fn new() -> ProtoWriter {
+        ProtoWriter { buf: Vec::new() }
+    }
+
+    pub fn with_capacity(cap: usize) -> ProtoWriter {
+        ProtoWriter {
+            buf: Vec::with_capacity(cap),
+        }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.buf
+    }
+
+    pub fn write_tag(&mut self, field_number: u32, wire_type: WireType) -> Result<(), ProtoError> {
+        if field_number == 0 || field_number > MAX_FIELD_NUMBER {
+            return Err(ProtoError::InvalidFieldNumber);
+        }
+        let tag = ((field_number as u64) << 3) | (wire_type as u64);
+        encode_varint(tag, &mut self.buf);
+        Ok(())
+    }
+
+    pub fn write_uint64(&mut self, field_number: u32, val: u64) -> Result<(), ProtoError> {
+        self.write_tag(field_number, WireType::Varint)?;
+        encode_varint(val, &mut self.buf);
+        Ok(())
+    }
+
+    pub fn write_int64(&mut self, field_number: u32, val: i64) -> Result<(), ProtoError> {
+        self.write_uint64(field_number, val as u64)
+    }
+
+    pub fn write_sint64(&mut self, field_number: u32, val: i64) -> Result<(), ProtoError> {
+        self.write_uint64(field_number, zigzag_encode_i64(val))
+    }
+
+    pub fn write_bool(&mut self, field_number: u32, val: bool) -> Result<(), ProtoError> {
+        self.write_uint64(field_number, u64::from(val))
+    }
+
+    pub fn write_fixed64(&mut self, field_number: u32, val: u64) -> Result<(), ProtoError> {
+        self.write_tag(field_number, WireType::Fixed64)?;
+        self.buf.extend_from_slice(&val.to_le_bytes());
+        Ok(())
+    }
+
+    pub fn write_double(&mut self, field_number: u32, val: f64) -> Result<(), ProtoError> {
+        self.write_fixed64(field_number, val.to_bits())
+    }
+
+    pub fn write_fixed32(&mut self, field_number: u32, val: u32) -> Result<(), ProtoError> {
+        self.write_tag(field_number, WireType::Fixed32)?;
+        self.buf.extend_from_slice(&val.to_le_bytes());
+        Ok(())
+    }
+
+    pub fn write_float(&mut self, field_number: u32, val: f32) -> Result<(), ProtoError> {
+        self.write_fixed32(field_number, val.to_bits())
+    }
+
+    pub fn write_bytes(&mut self, field_number: u32, data: &[u8]) -> Result<(), ProtoError> {
+        self.write_tag(field_number, WireType::LengthDelimited)?;
+        encode_varint(data.len() as u64, &mut self.buf);
+        self.buf.extend_from_slice(data);
+        Ok(())
+    }
+
+    pub fn write_string(&mut self, field_number: u32, s: &str) -> Result<(), ProtoError> {
+        self.write_bytes(field_number, s.as_bytes())
+    }
+
+    pub fn write_embedded<F>(&mut self, field_number: u32, build: F) -> Result<(), ProtoError>
+    where
+        F: FnOnce(&mut ProtoWriter) -> Result<(), ProtoError>,
+    {
+        let mut sub = ProtoWriter::new();
+        build(&mut sub)?;
+        self.write_bytes(field_number, sub.as_bytes())
+    }
+
+    pub fn write_packed_uint64(
+        &mut self,
+        field_number: u32,
+        values: &[u64],
+    ) -> Result<(), ProtoError> {
+        if values.is_empty() {
+            return Ok(());
+        }
+        let mut payload = Vec::with_capacity(values.len() * 4);
+        for &v in values {
+            encode_varint(v, &mut payload);
+        }
+        self.write_bytes(field_number, &payload)
+    }
+
+    pub fn write_packed_sint64(
+        &mut self,
+        field_number: u32,
+        values: &[i64],
+    ) -> Result<(), ProtoError> {
+        if values.is_empty() {
+            return Ok(());
+        }
+        let mut payload = Vec::with_capacity(values.len() * 4);
+        for &v in values {
+            encode_varint(zigzag_encode_i64(v), &mut payload);
+        }
+        self.write_bytes(field_number, &payload)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-copy ProtoReader
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldValue<'a> {
+    Varint(u64),
+    Fixed64([u8; 8]),
+    LengthDelimited(&'a [u8]),
+    Fixed32([u8; 4]),
+}
+
+impl<'a> FieldValue<'a> {
+    pub fn as_u64(self) -> Option<u64> {
+        match self {
+            FieldValue::Varint(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(self) -> Option<i64> {
+        self.as_u64().map(|v| v as i64)
+    }
+
+    pub fn as_sint64(self) -> Option<i64> {
+        self.as_u64().map(zigzag_decode_i64)
+    }
+
+    pub fn as_bool(self) -> Option<bool> {
+        self.as_u64().map(|v| v != 0)
+    }
+
+    pub fn as_fixed64(self) -> Option<u64> {
+        match self {
+            FieldValue::Fixed64(b) => Some(u64::from_le_bytes(b)),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(self) -> Option<f64> {
+        self.as_fixed64().map(f64::from_bits)
+    }
+
+    pub fn as_fixed32(self) -> Option<u32> {
+        match self {
+            FieldValue::Fixed32(b) => Some(u32::from_le_bytes(b)),
+            _ => None,
+        }
+    }
+
+    pub fn as_f32(self) -> Option<f32> {
+        self.as_fixed32().map(f32::from_bits)
+    }
+
+    pub fn as_bytes(self) -> Option<&'a [u8]> {
+        match self {
+            FieldValue::LengthDelimited(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> Result<Option<&'a str>, ProtoError> {
+        match self {
+            FieldValue::LengthDelimited(b) => core::str::from_utf8(b)
+                .map(Some)
+                .map_err(|_| ProtoError::InvalidUtf8),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn decode_packed_uint64(self) -> Result<Vec<u64>, ProtoError> {
+        let Some(mut slice) = self.as_bytes() else {
+            return Err(ProtoError::UnsupportedWireType(0));
+        };
+        let mut out = Vec::new();
+        while !slice.is_empty() {
+            let (v, used) = decode_varint(slice)?;
+            out.push(v);
+            slice = &slice[used..];
+        }
+        Ok(out)
+    }
+
+    pub fn decode_packed_sint64(self) -> Result<Vec<i64>, ProtoError> {
+        let raw = self.decode_packed_uint64()?;
+        Ok(raw.into_iter().map(zigzag_decode_i64).collect())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FieldRef<'a> {
+    pub field_number: u32,
+    pub value: FieldValue<'a>,
+}
+
+pub struct ProtoReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ProtoReader<'a> {
+    pub fn new(buf: &'a [u8]) -> ProtoReader<'a> {
+        ProtoReader { buf, pos: 0 }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pos >= self.buf.len()
+    }
+
+    pub fn next_field(&mut self) -> Result<Option<FieldRef<'a>>, ProtoError> {
+        if self.pos >= self.buf.len() {
+            return Ok(None);
+        }
+        let (tag, tag_len) = decode_varint(&self.buf[self.pos..])?;
+        self.pos += tag_len;
+        let wire_u32 = (tag & 0x07) as u32;
+        let field_u64 = tag >> 3;
+        if field_u64 == 0 || field_u64 > (MAX_FIELD_NUMBER as u64) {
+            return Err(ProtoError::InvalidFieldNumber);
+        }
+        let field_number = field_u64 as u32;
+        let wire_type = WireType::from_u32(wire_u32)?;
+
+        let value = match wire_type {
+            WireType::Varint => {
+                let (v, v_len) = decode_varint(&self.buf[self.pos..])?;
+                self.pos += v_len;
+                FieldValue::Varint(v)
+            }
+            WireType::Fixed64 => {
+                if self.pos + 8 > self.buf.len() {
+                    return Err(ProtoError::UnexpectedEof);
+                }
+                let mut b = [0u8; 8];
+                b.copy_from_slice(&self.buf[self.pos..self.pos + 8]);
+                self.pos += 8;
+                FieldValue::Fixed64(b)
+            }
+            WireType::Fixed32 => {
+                if self.pos + 4 > self.buf.len() {
+                    return Err(ProtoError::UnexpectedEof);
+                }
+                let mut b = [0u8; 4];
+                b.copy_from_slice(&self.buf[self.pos..self.pos + 4]);
+                self.pos += 4;
+                FieldValue::Fixed32(b)
+            }
+            WireType::LengthDelimited => {
+                let (len_u64, len_used) = decode_varint(&self.buf[self.pos..])?;
+                self.pos += len_used;
+                let len = usize::try_from(len_u64).map_err(|_| ProtoError::UnexpectedEof)?;
+                if self.pos.saturating_add(len) > self.buf.len() {
+                    return Err(ProtoError::UnexpectedEof);
+                }
+                let slice = &self.buf[self.pos..self.pos + len];
+                self.pos += len;
+                FieldValue::LengthDelimited(slice)
+            }
+        };
+
+        Ok(Some(FieldRef {
+            field_number,
+            value,
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// gRPC 5-byte Length-Prefixed-Message Framer
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrpcMessage {
+    pub compressed: bool,
+    pub payload: Vec<u8>,
+}
+
+pub fn encode_grpc_frame(
+    payload: &[u8],
+    compressed: bool,
+    max_message_bytes: usize,
+) -> Result<Vec<u8>, ProtoError> {
+    if payload.len() > max_message_bytes || payload.len() > (u32::MAX as usize) {
+        return Err(ProtoError::GrpcFrameTooLarge);
+    }
+    let mut out = Vec::with_capacity(5 + payload.len());
+    out.push(u8::from(compressed));
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+pub struct GrpcDeframer {
+    buf: Vec<u8>,
+    read_pos: usize,
+    max_message_bytes: usize,
+}
+
+impl GrpcDeframer {
+    pub fn new() -> GrpcDeframer {
+        GrpcDeframer {
+            buf: Vec::new(),
+            read_pos: 0,
+            max_message_bytes: DEFAULT_MAX_GRPC_MESSAGE_BYTES,
+        }
+    }
+
+    pub fn with_max_message_bytes(max_message_bytes: usize) -> GrpcDeframer {
+        GrpcDeframer {
+            buf: Vec::new(),
+            read_pos: 0,
+            max_message_bytes,
+        }
+    }
+
+    pub fn feed(&mut self, chunk: &[u8]) -> Result<(), ProtoError> {
+        let pending = self.buf.len() - self.read_pos;
+        if pending.saturating_add(chunk.len()) > self.max_message_bytes.saturating_add(5) * 2 {
+            return Err(ProtoError::GrpcFrameTooLarge);
+        }
+        if self.read_pos > 0 && self.read_pos >= self.buf.len() / 2 {
+            self.buf.drain(..self.read_pos);
+            self.read_pos = 0;
+        }
+        self.buf.extend_from_slice(chunk);
+        Ok(())
+    }
+
+    pub fn next_message(&mut self) -> Result<Option<GrpcMessage>, ProtoError> {
+        let slice = &self.buf[self.read_pos..];
+        if slice.len() < 5 {
+            return Ok(None);
+        }
+        let flag = slice[0];
+        let compressed = match flag {
+            0 => false,
+            1 => true,
+            other => return Err(ProtoError::InvalidGrpcCompressionFlag(other)),
+        };
+        let len = u32::from_be_bytes([slice[1], slice[2], slice[3], slice[4]]) as usize;
+        if len > self.max_message_bytes {
+            return Err(ProtoError::GrpcFrameTooLarge);
+        }
+        if slice.len() < 5 + len {
+            return Ok(None);
+        }
+        let payload = slice[5..5 + len].to_vec();
+        self.read_pos += 5 + len;
+        if self.read_pos == self.buf.len() {
+            self.buf.clear();
+            self.read_pos = 0;
+        }
+        Ok(Some(GrpcMessage {
+            compressed,
+            payload,
+        }))
+    }
+}
+
+impl Default for GrpcDeframer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proto3_scalars_nested_messages_packed_and_grpc_framing() {
+        let mut w = ProtoWriter::new();
+        w.write_uint64(1, 150).unwrap(); // classic Protobuf docs test vector: 08 96 01
+        assert_eq!(w.as_bytes(), &[0x08, 0x96, 0x01]);
+
+        w.write_sint64(2, -9_000_000).unwrap();
+        w.write_string(3, "rattle-rpc").unwrap();
+        w.write_double(4, 42.125).unwrap();
+        w.write_packed_sint64(5, &[-10, 0, 10, 999_999]).unwrap();
+        w.write_embedded(6, |sub| {
+            sub.write_bool(1, true)?;
+            sub.write_fixed32(2, 0xDEAD_BEEF)
+        })
+        .unwrap();
+
+        let encoded = w.into_bytes();
+        let grpc_wire =
+            encode_grpc_frame(&encoded, false, DEFAULT_MAX_GRPC_MESSAGE_BYTES).unwrap();
+
+        let mut deframer = GrpcDeframer::new();
+        for part in grpc_wire.chunks(2) {
+            deframer.feed(part).unwrap();
+        }
+        let msg = deframer.next_message().unwrap().unwrap();
+        assert!(!msg.compressed);
+        assert!(deframer.next_message().unwrap().is_none());
+
+        let mut r = ProtoReader::new(&msg.payload);
+        let f1 = r.next_field().unwrap().unwrap();
+        assert_eq!(f1.field_number, 1);
+        assert_eq!(f1.value.as_u64(), Some(150));
+
+        let f2 = r.next_field().unwrap().unwrap();
+        assert_eq!(f2.value.as_sint64(), Some(-9_000_000));
+
+        let f3 = r.next_field().unwrap().unwrap();
+        assert_eq!(f3.value.as_str().unwrap(), Some("rattle-rpc"));
+
+        let f4 = r.next_field().unwrap().unwrap();
+        assert_eq!(f4.value.as_f64(), Some(42.125));
+
+        let f5 = r.next_field().unwrap().unwrap();
+        assert_eq!(
+            f5.value.decode_packed_sint64().unwrap(),
+            vec![-10, 0, 10, 999_999]
+        );
+
+        let f6 = r.next_field().unwrap().unwrap();
+        let mut sub_r = ProtoReader::new(f6.value.as_bytes().unwrap());
+        assert_eq!(
+            sub_r.next_field().unwrap().unwrap().value.as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            sub_r.next_field().unwrap().unwrap().value.as_fixed32(),
+            Some(0xDEAD_BEEF)
+        );
+        assert!(sub_r.next_field().unwrap().is_none());
+        assert!(r.next_field().unwrap().is_none());
+    }
+}

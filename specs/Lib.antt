@@ -1,0 +1,5 @@
+from RattleGenerated.Prelude use Bool, leb, ℕ
+
+-- Protobuf field number upper bound invariant: field_no <= 536870911 (2^29 - 1).
+abbrev pub valid_proto_field_no : ℕ → Bool
+valid_proto_field_no field_no = leb field_no 536870911

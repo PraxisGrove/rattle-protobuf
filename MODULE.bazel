@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""rattle-protobuf: Proto3 binary wire codec and gRPC Length-Prefixed-Message framer for Rattle."""
+
+module(
+    name = "rattle_protobuf",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)
